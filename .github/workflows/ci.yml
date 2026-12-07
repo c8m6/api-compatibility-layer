@@ -30,12 +30,42 @@ jobs:
 
   image-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Build validation image
-        run: docker build --tag api-compatibility-layer:pr-validation .
+        run: docker build --pull --tag api-compatibility-layer:pr-validation .
       - name: Validate HTTP and TCP/UDP relay image
         run: bash script/validate-image api-compatibility-layer:pr-validation
+      - name: Verify container Ruby runtime
+        run: |
+          docker run --rm api-compatibility-layer:pr-validation ruby --version
+          docker run --rm api-compatibility-layer:pr-validation ruby -e 'abort "Ruby 3.4.13 or newer required" unless Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("3.4.13")'
+      - name: Prepare security report directory
+        run: mkdir -p tmp/security
+      - name: Scan validation image
+        id: trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.74.0
+          image-ref: api-compatibility-layer:pr-validation
+          timeout: 15m
+          scanners: vuln
+          vuln-type: os,library
+          format: json
+          output: tmp/security/trivy.json
+          exit-code: '0'
+          ignore-unfixed: false
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+      - name: Gate fixable HIGH/CRITICAL vulnerabilities
+        if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+        run: script/trivy-gate tmp/security/trivy.json
+      - name: Retain security reports
+        if: ${{ !cancelled() && hashFiles('tmp/security/*') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: image-security-reports
+          path: tmp/security/
+          retention-days: 14
