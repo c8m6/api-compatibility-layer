@@ -1,5 +1,11 @@
 # syntax=docker/dockerfile:1
-FROM ruby:3.4-slim AS dependencies
+FROM ruby:3.4-slim AS patched-base
+# Apply available Debian package fixes before building or running the application.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM patched-base AS dependencies
 WORKDIR /app
 ENV BUNDLE_PATH=/usr/local/bundle BUNDLE_WITHOUT=development:test BUNDLE_DEPLOYMENT=1
 COPY Gemfile Gemfile.lock ./
@@ -7,7 +13,7 @@ RUN --mount=type=secret,id=proxy_ca \
     if [ -f /run/secrets/proxy_ca ]; then export SSL_CERT_FILE=/run/secrets/proxy_ca; fi; \
     bundle install && rm -rf /usr/local/bundle/cache
 
-FROM ruby:3.4-slim AS runtime
+FROM patched-base AS runtime
 ARG APP_VERSION=development
 ARG APP_REVISION=unknown
 ARG APP_BUILD_TIME=unknown
