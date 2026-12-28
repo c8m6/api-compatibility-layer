@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Called only for branch requests, before building and again before publication.
+set -euo pipefail
+pattern='^refs/heads/release-requests/(dry-run|publish)/(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?)/[0-9a-f]{8,32}$'
+[[ "$GITHUB_REF" =~ $pattern ]] || { echo "Invalid release request" >&2; exit 1; }
+mode=${BASH_REMATCH[1]}
+tag=${BASH_REMATCH[2]}
+(( ${#tag} <= 128 )) || exit 1
+api="repos/$GITHUB_REPOSITORY/git"
+for ref in heads/main "${GITHUB_REF#refs/}"; do
+  sha=$(gh api "$api/ref/$ref" --jq .object.sha)
+  [[ "$sha" == "$GITHUB_SHA" ]] || { echo "$ref changed" >&2; exit 1; }
+done
+gh api "$api/matching-refs/tags/$tag" |
+  jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref != $ref)' >/dev/null ||
+  { echo "Cannot confirm tag is unused" >&2; exit 1; }
+echo "tag=$tag"
+echo "mode=$mode"

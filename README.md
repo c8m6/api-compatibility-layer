@@ -498,8 +498,22 @@ on `main` pushes and manual dispatch, with Ruby and `build-mode: none`. Private
 repositories need the applicable GitHub Code Security entitlement to run CodeQL;
 workflow configuration does not enable or purchase that service.
 
-The container workflow runs on published GitHub releases and manual dispatch.
-It checks out the release tag/current ref, tests the code, audits gems, builds
+The container workflow supports published GitHub releases, manual validation
+and explicit release requests. To request a release with repository write access,
+create a branch at the current tip of `main` using one of these names:
+
+- `release-requests/dry-run/v0.0.3/01234567` validates without publishing.
+- `release-requests/publish/v0.0.3/89abcdef` repeats validation, pushes the
+  tested image, tags the tested commit and creates the GitHub release.
+
+Use a new 8–32 character lowercase hexadecimal suffix for each request.
+Replace the example version with an unused `vMAJOR.MINOR.PATCH` tag, optionally
+ending in `-alpha.N`, `-beta.N` or `-rc.N`. Run the dry run first and review
+its results before requesting publication on the same commit. Only branch
+creation triggers a request. A moved branch or existing tag fails validation.
+A release created with the workflow token does not trigger a second build.
+
+The workflow checks out the event commit, tests the code, audits gems, builds
 with release metadata, validates the exact image, scans it and enforces the
 fixable HIGH/CRITICAL gate before Docker Hub login and push. Security reports are
 retained as artifacts for 14 days, including on a failing gate. A manual run
@@ -517,8 +531,8 @@ Published images receive the exact GitHub release tag. There is no automatic
 `latest` tag and no rebuild between scanning and pushing. Use Conventional Commit
 history and tags such as `v0.1.0` (a valid Docker tag). After successful publication,
 `git-cliff` and [cliff.toml](cliff.toml) generate notes for that release from feature,
-fix, performance and refactoring commits and update the existing GitHub release.
-The workflows never create a GitHub release themselves. GitHub Actions and scanner
+fix, performance and refactoring commits for the new or existing GitHub release.
+GitHub Actions and scanner
 versions follow the small, security-oriented release structure used by the
 maintainer's reference project. Dependabot proposes gem, base-image and action updates.
 

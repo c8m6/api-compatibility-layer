@@ -4,26 +4,44 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  create:
 
 permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ github.event_name }}-${{ github.ref }}
+  group: docker-${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/heads/release-requests/')) && 'release' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   image:
+    if: >-
+      github.event_name != 'create' ||
+      (github.event.ref_type == 'branch' && startsWith(github.event.ref, 'release-requests/'))
+    outputs:
+      tag: ${{ steps.request.outputs.tag || github.event.release.tag_name }}
+      mode: ${{ steps.request.outputs.mode }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       TEST_IMAGE: api-compatibility-layer:ci
     steps:
+      - name: Require current main before checking out a request
+        if: github.event_name == 'create'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.release.tag_name || github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Validate release request
+        id: request
+        if: github.event_name == 'create'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash script/check-release-request >> "$GITHUB_OUTPUT"
       - uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1
         with:
           ruby-version: '3.4'
@@ -36,9 +54,9 @@ jobs:
           bundle exec bundler-audit check --update --format json --output tmp/security/bundler-audit.json
       - name: Resolve release metadata
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ steps.request.outputs.tag || github.event.release.tag_name }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = release ]; then
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
             # Docker tags cannot contain slashes, whitespace or more than 128 characters.
             [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
             version="$RELEASE_TAG"
@@ -93,8 +111,13 @@ jobs:
           name: security-reports
           path: tmp/security/
           retention-days: 14
+      - name: Recheck main, request and tag before pushing
+        if: steps.request.outputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash script/check-release-request
       - name: Check Docker Hub configuration
-        if: github.event_name == 'release' && github.event.action == 'published'
+        if: github.event_name == 'release' || steps.request.outputs.mode == 'publish'
         env:
           DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
           DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
@@ -104,21 +127,21 @@ jobs:
           test -n "$DOCKERHUB_IMAGE" || { echo 'Set variable DOCKERHUB_IMAGE'; exit 1; }
           test -n "$DOCKERHUB_TOKEN" || { echo 'Set secret DOCKERHUB_TOKEN'; exit 1; }
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        if: github.event_name == 'release' && github.event.action == 'published'
+        if: github.event_name == 'release' || steps.request.outputs.mode == 'publish'
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Publish the tested image under the exact release tag
-        if: github.event_name == 'release' && github.event.action == 'published'
+        if: github.event_name == 'release' || steps.request.outputs.mode == 'publish'
         env:
-          PUBLISH_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}:${{ github.event.release.tag_name }}
+          PUBLISH_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}:${{ env.APP_VERSION }}
         run: |
           docker tag "$TEST_IMAGE" "$PUBLISH_IMAGE"
           docker push "$PUBLISH_IMAGE"
 
   release_notes:
     needs: image
-    if: github.event_name == 'release' && github.event.action == 'published'
+    if: github.event_name == 'release' || needs.image.outputs.mode == 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -126,9 +149,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Tag the tested commit after Docker publication
+        if: needs.image.outputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          bash script/check-release-request
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$GITHUB_SHA"
+          git tag "$RELEASE_TAG" "$GITHUB_SHA"
       - uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
         with:
           version: v2.13.1
@@ -137,8 +170,15 @@ jobs:
           github_token: ${{ github.token }}
         env:
           OUTPUT: release-notes.md
-      - name: Update published release notes
+      - name: Create requested release or update published notes
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          RELEASE_TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          else
+            flags=(--verify-tag --title "$RELEASE_TAG" --notes-file release-notes.md)
+            if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+          fi
